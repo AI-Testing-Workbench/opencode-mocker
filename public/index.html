@@ -316,6 +316,7 @@
           <option value="longturns">Long Turns — 长轮次对话压测 🔁（50/100/150 轮）</option>
           <option value="showcase">Showcase — 工具样式全览 🖼（webview 发送「样式秀」）</option>
           <option value="memhog">Memhog - 大文本流式内存压测</option>
+          <option value="blank">Blank — webview 白屏复现套件 🖥️</option>
           <option value="echo">Echo — 回显用户输入</option>
           <option value="fixed">Fixed — 固定回复</option>
           <option value="delay">Delay — 延迟响应</option>
@@ -393,6 +394,40 @@
       <div class="hint">每轮输出指定大小的文本和一次 bash echo，自驱动执行。300 轮 × 4 MiB 累计输出约 1.17 GiB；实际堆用量与渲染、压缩和缓存有关，完成轮数不代表未泄漏。</div>
       <div class="hint">在 TestAgent 中使用 OpenAI 兼容的 /v1/chat/completions 接口并允许 bash。服务端默认接收最大 256 MiB 请求体，可用 BODY_LIMIT 覆盖；该模式日志只保留摘要。</div>
       <button class="apply-btn" onclick="applyConfig()">应用并重置轮次</button>
+    </div>
+
+    <!-- blank 白屏复现套件配置 -->
+    <div class="config-panel" id="cfg-blank">
+      <div class="section-title">webview 白屏复现套件</div>
+      <div>
+        <label>子场景</label>
+        <select id="blankCase">
+          <option value="notify">notify — 长任务+完成通知（通知点击/切屏回来白屏链路）⭐</option>
+          <option value="subtask">subtask — 子代理 MB 级大输出（全量推送+内联渲染 OOM）</option>
+          <option value="links">links — 10 种链接探针（点击链接导航白屏）</option>
+          <option value="hidden">hidden — 高频大块流式（隐藏期堆积，切回假死）</option>
+        </select>
+      </div>
+      <div>
+        <label>单轮持续时长 (ms)</label>
+        <input type="number" id="blankRunMs" value="90000" min="5000" max="1800000" step="1000" />
+      </div>
+      <div>
+        <label>分块大小 (KiB)</label>
+        <input type="number" id="blankChunkKB" value="4" min="1" max="256" step="1" />
+      </div>
+      <div>
+        <label>分块间隔 (ms)</label>
+        <input type="number" id="blankChunkMs" value="30" min="0" max="2000" step="10" />
+      </div>
+      <div>
+        <label>子会话输出 (MiB, subtask)</label>
+        <input type="number" id="blankSubtaskMB" value="8" min="0.1" max="64" step="0.1" />
+      </div>
+      <div class="hint">notify/hidden：发送任意消息开始长任务；结束时系统弹「任务完成」通知，点击通知验证 revealWebview 是否失效，切走再切回验证白屏。</div>
+      <div class="hint">subtask：父会话派发 task 子代理并输出大内容，验证子会话全量 messagesLoaded 推送与 TaskToolExpanded 内联渲染压力。</div>
+      <div class="hint">links：新会话发送任意消息，逐个点击 10 种链接，标注了「预期白屏」的项若点击后页面变白且无日志，即命中「无全局导航守卫」根源。</div>
+      <button class="apply-btn" onclick="applyConfig()">应用配置</button>
     </div>
 
     <!-- fixed config -->
@@ -699,6 +734,7 @@
     'duplicate-response': { cls: 'badge-error',  text: 'Duplicate Response 🔁' },
     'longturns':   { cls: 'badge-scenario',      text: 'Long Turns 🔁' },
     memhog:       { cls: 'badge-bigdata',       text: '内存压测' },
+    'blank':      { cls: 'badge-bigdata',       text: '白屏复现 🖥️' },
     echo:          { cls: 'badge-echo',          text: 'Echo'          },
     fixed:         { cls: 'badge-fixed',         text: 'Fixed'         },
     delay:         { cls: 'badge-delay',         text: 'Delay'         },
@@ -762,6 +798,12 @@
       for (const key of ['memhogTurns', 'memhogMB', 'memhogChunkKB', 'memhogDelayMs']) {
         body[key] = Number(document.getElementById(key).value);
       }
+    } else if (mode === 'blank') {
+      body.blankCase     = document.getElementById('blankCase').value;
+      body.blankRunMs    = parseInt(document.getElementById('blankRunMs').value) || 90000;
+      body.blankChunkKB  = parseInt(document.getElementById('blankChunkKB').value) || 4;
+      body.blankChunkMs  = parseInt(document.getElementById('blankChunkMs').value) || 30;
+      body.blankSubtaskMB = parseFloat(document.getElementById('blankSubtaskMB').value) || 8;
     } else if (mode === 'fixed') {
       body.fixedReply = document.getElementById('fixedReply').value;
     } else if (mode === 'delay') {
@@ -1033,6 +1075,9 @@
       if (data.turns)                document.getElementById('longturnsTurns').value     = data.turns;
       if (data.turnDelayMs !== undefined) document.getElementById('longturnsDelay').value = data.turnDelayMs;
       for (const key of ['memhogTurns', 'memhogMB', 'memhogChunkKB', 'memhogDelayMs']) {
+        if (data[key] !== undefined) document.getElementById(key).value = data[key];
+      }
+      for (const key of ['blankCase', 'blankRunMs', 'blankChunkKB', 'blankChunkMs', 'blankSubtaskMB']) {
         if (data[key] !== undefined) document.getElementById(key).value = data[key];
       }
       if (data.fixedReply)         document.getElementById('fixedReply').value         = data.fixedReply;

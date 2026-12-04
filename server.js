@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const memhog = require('./scenarios/memhog-scenario');
+const blank = require('./scenarios/blank-scenario');
 
 // ── 场景状态（内存） ──
 let scenarioConfig = {
@@ -55,6 +56,12 @@ let scenarioConfig = {
   subChunkMs: 300,              // 子会话流式分片间隔
   resumeEcho: true,             // 恢复时回显 task_id，让子会话续跑
   parentFailAfterResume: false, // 恢复后让父会话 LLM 请求失败，复现"按钮常驻+点击看似无反应"
+  // blank 场景（webview 白屏复现套件）：notify/subtask/links/hidden 四个子场景
+  blankCase: 'notify',          // 子场景
+  blankRunMs: 90000,            // notify/hidden：单轮持续输出时长
+  blankChunkKB: 4,              // hidden 附加随机块大小 / subtask 子会话分块大小
+  blankChunkMs: 30,             // 分块间隔
+  blankSubtaskMB: 8,            // subtask：子会话输出总量
 };
 
 // slow-turn 请求计数（内存）：区分"首轮"和"点继续后的 resume 轮"
@@ -587,6 +594,8 @@ app.get('/api/scenario', (_req, res) => res.json(scenarioConfig));
 app.post('/api/scenario', (req, res) => {
   const settings = memhog.configure(req.body);
   if (settings.error) return res.status(400).json({ error: settings.error });
+  const blankSettings = blank.configure(req.body);
+  if (blankSettings.error) return res.status(400).json({ error: blankSettings.error });
   const { mode, fixedReply, delayMs, sizeMB, statusCode, message,
           longrunHours, longrunIntervalMs, resetAfterBytes, hangAfterChunks,
           streamErrorAfterMs, toolHangPartial, loopCount,
@@ -594,16 +603,18 @@ app.post('/api/scenario', (req, res) => {
           failTimes, failKind, midWords, recoverReply,
            slowTurnMs, slowStyle, slowSteps, slowStepMs, slowTool, slowReportEveryMs,
            slowFailFirst, slowFailTimes, slowFailAfterMs, slowFailCode,
-           subHoldMs, subChunkMs, resumeEcho, parentFailAfterResume } = req.body;
+           subHoldMs, subChunkMs, resumeEcho, parentFailAfterResume,
+           blankCase, blankRunMs, blankChunkKB, blankChunkMs, blankSubtaskMB } = req.body;
   const validModes = ['scenario', 'duplicate-response','echo', 'fixed', 'delay', 'bigdata', 'error', 'longrun',
                       'reset', 'hang', 'stream-error', 'tool-hang', 'tool-mocker', 'thinking-hang', 'flaky',
-                      'slow-turn', 'longturns', 'taskrace', 'psbash', 'memhog', 'showcase'];
+                      'slow-turn', 'longturns', 'taskrace', 'psbash', 'memhog', 'showcase', 'blank'];
   if (!validModes.includes(mode)) {
     return res.status(400).json({ error: 'Invalid mode' });
   }
   const prevMode = scenarioConfig.mode;
   scenarioConfig.mode = mode;
   Object.assign(scenarioConfig, settings);
+  Object.assign(scenarioConfig, blankSettings);
   memhog.reset();
   if (fixedReply        !== undefined) scenarioConfig.fixedReply        = String(fixedReply);
   if (delayMs           !== undefined) scenarioConfig.delayMs           = Math.max(0, parseInt(delayMs));
@@ -637,6 +648,14 @@ app.post('/api/scenario', (req, res) => {
   if (subChunkMs        !== undefined) scenarioConfig.subChunkMs        = Math.min(5000, Math.max(50, parseInt(subChunkMs)));
   if (resumeEcho        !== undefined) scenarioConfig.resumeEcho        = !!resumeEcho;
   if (parentFailAfterResume !== undefined) scenarioConfig.parentFailAfterResume = !!parentFailAfterResume;
+  if (blankCase         !== undefined) scenarioConfig.blankCase         = blank.CASES.includes(blankCase) ? blankCase : scenarioConfig.blankCase;
+  if (blankRunMs        !== undefined) scenarioConfig.blankRunMs        = Math.min(1800000, Math.max(5000, parseInt(blankRunMs)));
+  if (blankChunkKB      !== undefined) scenarioConfig.blankChunkKB      = Math.min(256, Math.max(1, parseInt(blankChunkKB)));
+  if (blankChunkMs      !== undefined) scenarioConfig.blankChunkMs      = Math.min(2000, Math.max(0, parseInt(blankChunkMs)));
+  if (blankSubtaskMB    !== undefined) scenarioConfig.blankSubtaskMB    = Math.min(64, Math.max(0.1, parseFloat(blankSubtaskMB)));
+  if (mode === 'blank') {
+    console.log(`\n🖥️ blank 白屏复现套件已切换 (case=${scenarioConfig.blankCase}, runMs=${scenarioConfig.blankRunMs}, chunkKB=${scenarioConfig.blankChunkKB}, subtaskMB=${scenarioConfig.blankSubtaskMB})`);
+  }
   // 切到 taskrace 时清空统计，便于驱动脚本断言
   if (mode === 'taskrace') {
     taskraceStats.childRuns = 0;
@@ -819,6 +838,13 @@ async function scenarioMiddleware(req, res, next) {
   if (mode === 'memhog') {
     if (req.path !== '/v1/chat/completions') {
       return res.status(400).json({ error: 'memhog 场景需要使用 OpenAI 兼容的 /v1/chat/completions 接口' });
+    }
+    return next();
+  }
+
+  if (mode === 'blank') {
+    if (req.path !== '/v1/chat/completions') {
+      return res.status(400).json({ error: 'blank 场景需要使用 OpenAI 兼容的 /v1/chat/completions 接口' });
     }
     return next();
   }
@@ -1584,6 +1610,11 @@ app.post('/v1/chat/completions', scenarioMiddleware, async (req, res) => {
   if (scenarioConfig.mode === 'memhog') {
     logRequest(req.path, req.body, { mockerMode: 'memhog', phase: 'request' });
     return memhog.handle(req, res, { ...scenarioConfig });
+  }
+
+  if (scenarioConfig.mode === 'blank') {
+    logRequest(req.path, req.body, { mockerMode: 'blank', blankCase: scenarioConfig.blankCase, phase: 'request' });
+    return blank.handle(req, res, { ...scenarioConfig });
   }
 
   // Tool Mocker 模式：模拟 LLM 返回工具调用
