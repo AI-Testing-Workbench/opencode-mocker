@@ -66,6 +66,9 @@ let flakyHits = 0;
 // ── longturns 轮次计数（内存）：sessionId -> { done } ──
 const longTurns = new Map();
 
+// ── showcase 样式全览步进（内存）：sessionId -> { step, dir } ──
+const showcaseState = new Map();
+
 // ── 会话循环跟踪（内存） ──
 const sessionLoops = new Map(); // sessionId -> { current: number, total: number, currentStep: number }
 
@@ -362,6 +365,37 @@ function sendToolStream(res, content, toolCall, model) {
   res.end();
 }
 
+// showcase：文本 + 可选 reasoning + 单个 tool_call（流式）
+function sendShowcaseStream(res, step, model) {
+  const id = `chatcmpl-${uuidv4()}`;
+  const created = Math.floor(Date.now() / 1000);
+  const chunk = (delta, finish) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: model || 'mock-model', choices: [{ index: 0, delta, finish_reason: finish ?? null }] })}\n\n`;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.write(chunk({ role: 'assistant' }));
+  if (step.reasoning) res.write(chunk({ reasoning_content: step.reasoning }));
+  res.write(chunk({ content: step.text }));
+  res.write(chunk({ tool_calls: [{ index: 0, id: step.tool.id, type: step.tool.type, function: step.tool.function }] }));
+  res.write(chunk({}, 'tool_calls'));
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+// showcase：非流式版本
+function showcaseMessage(step, model) {
+  const msg = { role: 'assistant', content: step.text, tool_calls: [step.tool] };
+  if (step.reasoning) msg.reasoning_content = step.reasoning;
+  return {
+    id: `chatcmpl-${uuidv4()}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || 'mock-model',
+    choices: [{ index: 0, message: msg, finish_reason: 'tool_calls' }],
+    usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+  };
+}
+
 function generateBigContent(targetBytes) {
   const sentence = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris. ';
   let result = '';
@@ -563,7 +597,7 @@ app.post('/api/scenario', (req, res) => {
            subHoldMs, subChunkMs, resumeEcho, parentFailAfterResume } = req.body;
   const validModes = ['scenario', 'duplicate-response','echo', 'fixed', 'delay', 'bigdata', 'error', 'longrun',
                       'reset', 'hang', 'stream-error', 'tool-hang', 'tool-mocker', 'thinking-hang', 'flaky',
-                      'slow-turn', 'longturns', 'taskrace', 'psbash', 'memhog'];
+                      'slow-turn', 'longturns', 'taskrace', 'psbash', 'memhog', 'showcase'];
   if (!validModes.includes(mode)) {
     return res.status(400).json({ error: 'Invalid mode' });
   }
@@ -790,7 +824,7 @@ async function scenarioMiddleware(req, res, next) {
   }
 
   // scenario、tool-mocker、invalid-tool 和 longturns 模式：放行，走多轮对话逻辑
-  if (mode === 'scenario'|| mode === 'duplicate-response' || mode === 'tool-mocker' || mode === 'invalid-tool' || mode === 'longturns' || mode === 'psbash') return next();
+  if (mode === 'scenario'|| mode === 'duplicate-response' || mode === 'tool-mocker' || mode === 'invalid-tool' || mode === 'longturns' || mode === 'psbash' || mode === 'showcase') return next();
 
   // ── taskrace：父子会话 task 编排（"停止→恢复任务"按钮竞态复现专用） ──
   if (mode === 'taskrace') {
@@ -1767,6 +1801,158 @@ app.post('/v1/chat/completions', scenarioMiddleware, async (req, res) => {
   //
   // 原理：每条 assistant 回复都带一个无害的 bash echo 工具调用，客户端执行工具后
   // 会自动回灌 tool 结果并再次请求 LLM —— 如此自驱动，无需人工输入。
+  // ── showcase：webview 工具样式全览 ──
+  // 用户消息含「样式秀/showcase」的会话进入演示序列，每收到一个工具结果推进一步，
+  // 依次触发 todowrite/bash(成功·超时·失败)/write/edit/read/glob/grep/webfetch(错误)/task/question。
+  // 其他会话（如 task 子代理）命中不到关键词时只回一句纯文本，天然终止。
+  if (scenarioConfig.mode === 'showcase') {
+    const sessionId = getSessionId(messages);
+    if (isSummaryRequest(messages, tools)) {
+      const content = '上下文摘要：样式全览演示进行中，按既定步骤继续。';
+      if (stream) return sendStream(res, content, model);
+      return res.json(buildMessage(content, model));
+    }
+    const last = messages[messages.length - 1];
+    let st = showcaseState.get(sessionId);
+    if (!st) {
+      const text = typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content || '');
+      if (last?.role === 'user' && text.includes('带工具子任务演示')) {
+        st = { sub: true };
+        showcaseState.set(sessionId, st);
+      } else if (last?.role !== 'user' || !/样式秀|showcase/i.test(text)) {
+        // 普通子代理会话：回一句纯文本天然终止；其他会话：提示触发词，避免用户盲测
+        const isSubtask = text.includes('子任务演示');
+        const content = isSubtask
+          ? '你好，我是子任务演示，只回复这一句话。'
+          : '当前处于 Showcase 样式演示模式：请在【新会话】发送「样式秀」开始 20 步工具卡片演示（清单/命令成功·超长输出·超时·失败/patch/读写编辑/参数错误/搜索/网络成败/子代理/提问/API错误重试/长markdown）。';
+        if (stream) return sendStream(res, content, model);
+        return res.json(buildMessage(content, model));
+      } else {
+        st = { step: -1, dir: null };
+        showcaseState.set(sessionId, st);
+      }
+    }
+
+    // 带工具的子代理会话：一次 bash 调用后收尾
+    if (st.sub) {
+      if (last?.role === 'tool') {
+        showcaseState.delete(sessionId);
+        const done = '带工具子任务演示完成：上方是我在子代理里执行的一次 bash 调用，随后回复本句。';
+        if (stream) return sendStream(res, done, model);
+        return res.json(buildMessage(done, model));
+      }
+      const sub = {
+        text: '子代理先执行一条命令再回复。',
+        tool: { id: `call_showcase_sub_${Date.now()}`, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'echo subagent-tool-demo', description: '子代理内工具调用演示' }) } },
+      };
+      console.log('  🖼  Showcase subagent tool step');
+      if (stream) return sendShowcaseStream(res, sub, model);
+      return res.json(showcaseMessage(sub, model));
+    }
+
+    if (last?.role === 'user') st.step = 0;
+    else if (last?.role === 'tool') {
+      // provider 自动重试会带同一份历史（末尾还是同一条 tool 结果），
+      // 按 tool_call_id 去重，只有新结果才推进步进
+      if (last.tool_call_id !== st.lastTool) {
+        st.lastTool = last.tool_call_id;
+        st.step += 1;
+        if (st.step === 1 && typeof last.content === 'string') {
+          const line = last.content.trim().split(/\r?\n/).pop() || '';
+          if (/^([A-Za-z]:[\\/]|\/)/.test(line)) st.dir = line;
+        }
+      }
+    } else if (last?.role === 'assistant' && st.fail) {
+      // 用户在错误卡片点了重试：历史末尾是带 error 的 assistant 消息，此时才推进
+      st.fail = false;
+      st.step += 1;
+    }
+    const dir = st.dir || '/tmp';
+    const win = /^[A-Za-z]:[\\/]/.test(dir);
+    const file = `${dir}${win ? '\\' : '/'}.testagent-showcase.md`;
+    const call = (name, args) => ({
+      id: `call_showcase_${st.step}_${Date.now()}`,
+      type: 'function',
+      function: { name, arguments: JSON.stringify(args) },
+    });
+    const steps = [
+      {
+        text: '开始样式全览演示：先建立任务清单（todowrite 卡片）。',
+        reasoning: '用户想看全部工具卡片的样式，按清单、命令、文件、搜索、网络、子任务、提问、错误、长文本的顺序逐个演示。',
+        tool: call('todowrite', { todos: [
+          { content: '命令类：成功、超长输出、超时、失败', status: 'in_progress', priority: 'high' },
+          { content: '文件类：write、edit、apply_patch、read、参数错误', status: 'pending', priority: 'medium' },
+          { content: '其他：搜索、网络、子代理、提问、API 错误、长 markdown', status: 'pending', priority: 'low' },
+        ] }),
+      },
+      { text: '先定位工作区目录。', tool: call('bash', { command: 'pwd || cd', description: '定位工作区目录' }) },
+      { text: '成功命令（退出码 0，默认折叠）。', tool: call('bash', { command: 'echo showcase-ok && echo 第二行输出', description: '成功命令演示' }) },
+      { text: '超长输出命令（5000 行，触发截断提示与完整输出文件链接）。', tool: call('bash', { command: 'seq 1 5000', description: '超长输出截断演示' }) },
+      { text: '故意让一条命令超时：限制 2 秒，命令要跑 30 秒（黄色警告环）。', tool: call('bash', win
+        ? { command: 'ping -n 31 127.0.0.1 >nul', timeout: 2000, description: '超时命令演示' }
+        : { command: 'sleep 30', timeout: 2000, description: '超时命令演示' }) },
+      { text: '故意让一条命令失败：退出码 3（错误态，标题变红）。', tool: call('bash', win
+        ? { command: 'echo 这是一条错误输出 1>&2 & exit 3', description: '失败命令演示' }
+        : { command: 'echo 这是一条错误输出 >&2; exit 3', description: '失败命令演示' }) },
+      { text: `创建演示文件 ${file}（write 卡片，展开显示内容）。`, tool: call('write', { filePath: file, content: '# TestAgent 样式演示\n\nshowcase-demo-line\n\n这一行用于编辑演示。\n\n第三行：多余的内容，用来让 write 卡片展开后有明显高度。\n' }) },
+      { text: '修改刚才的文件（edit 卡片，展开显示 diff）。', tool: call('edit', { filePath: file, oldString: 'showcase-demo-line', newString: 'showcase-edited-line（已被 edit 工具修改）' }) },
+      { text: '一次 patch 新增两个文件（apply_patch 多文件卡片）。', tool: call('apply_patch', { patchText: '*** Begin Patch\n*** Add File: showcase-patch-1.txt\n+patch 演示文件一\n+第二行\n*** Add File: showcase-patch-2.txt\n+patch 演示文件二\n*** End Patch' }) },
+      { text: '读取文件（read 行样式：无展开箭头，文件名可点击打开）。', tool: call('read', { filePath: file }) },
+      { text: '故意发送缺少 filePath 的 read 调用（参数校验错误卡片）。', tool: { id: `call_showcase_invalid_${Date.now()}`, type: 'function', function: { name: 'read', arguments: '{}' } } },
+      { text: '按文件名搜索（glob 行）。', tool: call('glob', { pattern: '**/.testagent-showcase.md', path: dir }) },
+      { text: '按内容搜索（grep 行）。', tool: call('grep', { pattern: 'showcase', path: dir, include: '*.md' }) },
+      { text: '故意请求一个不存在的端口，展示 webfetch 错误态。', tool: call('webfetch', { url: 'http://127.0.0.1:9/showcase', format: 'text' }) },
+      { text: '请求 mocker 自身的健康检查，展示 webfetch 成功态。', tool: call('webfetch', { url: `http://127.0.0.1:${PORT}/health`, format: 'text' }) },
+      { text: '启动一个纯文本子任务，演示 task 卡片的基础展开。', tool: call('task', { description: '子任务样式演示', subagent_type: 'general', prompt: '只回复一句话：你好，我是子任务演示。不要调用任何工具。' }) },
+      { text: '启动一个带工具的子任务，演示子代理内嵌套工具行。', tool: call('task', { description: '带工具子任务', subagent_type: 'general', prompt: '先调用一次 bash 工具执行 echo，然后回复：带工具子任务演示完成。' }) },
+      { text: '用 question 工具向你确认（单选 + 多选 + 自由输入）。', tool: call('question', { questions: [
+        { question: '样式全览演示到此完成，整体观感是否符合预期？', header: '整体样式', options: [
+          { label: '符合预期', description: '车道、配色、行样式都正常' },
+          { label: '还有问题', description: '某些卡片样式仍需调整' },
+        ] },
+        { question: '后续还想补充演示哪些形态？', header: '补充形态', multiple: true, options: [
+          { label: 'MCP 工具', description: '外部 MCP 工具卡片' },
+          { label: '上下文压缩', description: 'compaction 摘要行' },
+          { label: '附件渲染', description: '图片/文件附件' },
+        ] },
+        { question: '也可以直接输入任意自定义文本，测试自由作答的渲染。', header: '自由作答', options: [
+          { label: '跳过', description: '不做自定义输入' },
+        ] },
+      ] }) },
+      { fail: true },
+      { text: '# 样式全览演示收尾\n\n这是最后一步：一段**长 markdown** 流式渲染演示，覆盖以下元素。\n\n## 代码块\n\n```ts\nconst rows = createMemo((prev: TranscriptRow[] | undefined) =>\n  transcriptRows(turns(), session.getParts, { queued: queuedIDs() }, prev),\n)\n```\n\n## 表格\n\n| 形态 | 步骤 | 状态 |\n|---|---|---|\n| bash 超时环 | 第 4 步 | 已演示 |\n| apply_patch | 第 8 步 | 已演示 |\n| API 错误重试 | 倒数第 2 步 | 已演示 |\n\n## 列表\n\n- 嵌套列表演示：\n  - 二级项目 A\n  - 二级项目 B（含行内代码 `transcriptRows()`）\n\n> 引用块：车道居中与 24px 行样式在宽面板下应保持一致。\n\n行内文件引用演示：packages/kilo-vscode/webview-ui/src/components/chat/MessageList.tsx:404\n\n演示文件保留在 ' + file + '，以及工作区下的 showcase-patch-1.txt / showcase-patch-2.txt，看完可手动删除。全部 20 步样式演示到此结束。' },
+    ];
+
+    if (st.step >= steps.length) {
+      showcaseState.delete(sessionId);
+      const content = `样式全览演示完成（安全收尾）：共 ${steps.length} 步。`;
+      if (stream) return sendStream(res, content, model);
+      return res.json(buildMessage(content, model));
+    }
+
+    const step = steps[Math.max(st.step, 0)];
+
+    if (step.fail) {
+      st.fail = true;
+      console.log(`  🖼  Showcase forced API error (step ${st.step + 1}/${steps.length})`);
+      logRequest('/v1/chat/completions', req.body, { mockerMode: 'showcase', phase: 'api-error' });
+      return res.status(500).json({ error: { message: 'mock 强制 API 错误：演示 ErrorDisplay 与重试按钮' } });
+    }
+
+    if (!step.tool) {
+      showcaseState.delete(sessionId);
+      console.log(`  🖼  Showcase final long-markdown step done`);
+      logRequest('/v1/chat/completions', req.body, { mockerMode: 'showcase', phase: 'finish' });
+      if (stream) return sendStream(res, step.text, model);
+      return res.json(buildMessage(step.text, model));
+    }
+
+    console.log(`  🖼  Showcase step ${st.step + 1}/${steps.length}: ${step.tool.function.name}`);
+    logRequest('/v1/chat/completions', req.body, { mockerMode: 'showcase', phase: 'step', name: step.tool.function.name });
+    if (stream) return sendShowcaseStream(res, step, model);
+    return res.json(showcaseMessage(step, model));
+  }
+
   // 每轮 = 1 条 assistant 文本 + 1 次工具往返；跑满 turns 轮后发一条收尾消息（stop）。
   // 50/100/150 轮分别产生约 100/200/300 条消息项，用于压测 webview 渲染是否会崩。
   if (scenarioConfig.mode === 'longturns') {

@@ -314,6 +314,7 @@
           <option value="scenario">Scenario — 多轮对话场景</option>
           <option value="duplicate-response">Duplicate Response — 连续相同内容检测 🔁</option>
           <option value="longturns">Long Turns — 长轮次对话压测 🔁（50/100/150 轮）</option>
+          <option value="showcase">Showcase — 工具样式全览 🖼（webview 发送「样式秀」）</option>
           <option value="memhog">Memhog - 大文本流式内存压测</option>
           <option value="echo">Echo — 回显用户输入</option>
           <option value="fixed">Fixed — 固定回复</option>
@@ -714,10 +715,11 @@
     'tool-mocker': { cls: 'badge-scenario',      text: 'Tool Mocker 🔧' },
     'invalid-tool': { cls: 'badge-error',        text: 'Invalid Tool ⚠️' },
     'psbash':      { cls: 'badge-scenario',      text: 'PS-Bash 🐧' },
+    'showcase':    { cls: 'badge-scenario',      text: 'Showcase 🖼' },
   };
 
   // modes that have no config panel and apply immediately on select
-  const INSTANT_MODES = new Set(['scenario','duplicate-response', 'echo', 'invalid-tool', 'psbash']);
+  const INSTANT_MODES = new Set(['scenario','duplicate-response', 'echo', 'invalid-tool', 'psbash', 'showcase']);
 
   let logs = [];
   let selectedKey = null; // 当前展开的日志 timestamp

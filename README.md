@@ -37,6 +37,27 @@ node test-duplicate-response.js
 
 **场景文件**：`scenarios/duplicate-response-scenario.js`
 
+### 🖼 工具样式全览（showcase）
+
+一次会话演示 webview 全部工具卡片形态，用于样式走查：
+
+```bash
+node server.js
+curl -X POST localhost:3100/api/scenario -H 'Content-Type: application/json' -d '{"mode":"showcase"}'
+# webview 里新建会话，发送：样式秀
+```
+
+自动依次触发（每收到一个工具结果推进一步，provider 自动重试按 tool_call_id 幂等去重）：
+`todowrite(+reasoning) → bash pwd（探测工作区，跨 macOS/Windows）→ bash 成功 → bash 超长输出 5000 行（截断+文件链接）→ bash 超时（黄色警告环）→ bash 失败（红标题）→ write → edit → apply_patch（多文件卡）→ read → read 缺参（校验错误卡）→ glob → grep → webfetch 错误 → webfetch 成功（mocker /health）→ task 纯文本子代理 → task 带工具子代理（嵌套工具行）→ question（单选+多选+自由输入）→ 强制 HTTP 500（ErrorDisplay+重试按钮，需点一次重试继续）→ 长 markdown 流式收尾（代码块/表格/嵌套列表/引用/行内文件引用）`。
+
+说明：
+- 共 20 步；倒数第 2 步返回 500，消息流出现错误卡片，点「重试」才继续收尾
+- 第 0 步带 `reasoning_content`，可顺带检查推理行样式
+- 演示文件写到工作区 `.testagent-showcase.md`、`showcase-patch-1.txt`、`showcase-patch-2.txt`，看完手动删除
+- question 步骤会阻塞等待你在弹窗里作答，作答后继续
+- 两种子代理（纯文本 / 带工具）由 prompt 关键词自动识别，天然终止
+- Windows 下超时演示自动改用 `ping -n 31`，失败演示改用 `& exit 3`
+
 ### 🛑 Abort 测试
 
 测试 session abort 后 UI 状态恢复：
