@@ -61,6 +61,22 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// 背压写入：消费端慢时等待 drain，避免 socket 缓冲把 mocker 自己撑爆。
+function writeFrame(res, controller, value) {
+  if (controller.signal.aborted) return Promise.resolve(false);
+  if (res.write(value)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const done = (ok) => {
+      controller.signal.removeEventListener('abort', abort);
+      resolve(ok);
+    };
+    const drain = () => done(true);
+    const abort = () => done(false);
+    res.once('drain', drain);
+    controller.signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
 // 重渲染 markdown 块：标题/段落/列表/表格/代码块，触发 marked + Shiki + 布局成本
 function heavyBlock(n) {
   return [
@@ -103,35 +119,36 @@ async function longStreamCase(res, cfg, stream, model, caseName) {
   }
 
   sseHead(res);
-  res.write(frame(id, created, model, { role: 'assistant', content: '' }));
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  if (!await writeFrame(res, controller, frame(id, created, model, { role: 'assistant', content: '' }))) return;
 
-  let aborted = false;
-  res.once('close', () => { aborted = true; });
   let n = 0;
   const started = Date.now();
   let lastReport = started;
-  while (Date.now() < deadline && !aborted) {
+  while (Date.now() < deadline && !controller.signal.aborted) {
     let piece = heavyBlock(++n);
     if (caseName === 'hidden') {
       // 隐藏期堆积场景：额外灌入随机大块文本，放大消息体与内存压力
       const extra = randomBytes(Math.max(0, cfg.blankChunkKB * 1024 - piece.length));
       piece += `\n\`${extra.toString('hex').replace(/(.{160})/g, '$1\n')}\`\n\n`;
     }
-    try { res.write(frame(id, created, model, { content: piece })); } catch { aborted = true; break; }
+    if (!await writeFrame(res, controller, frame(id, created, model, { content: piece }))) break;
     if (cfg.blankChunkMs) await sleep(cfg.blankChunkMs);
     if (Date.now() - lastReport >= 30000) {
       lastReport = Date.now();
       console.log(`  🖥️ blank/${caseName}: 已输出 ${n} 块，${Math.round((Date.now() - started) / 1000)}s / ${Math.round(cfg.blankRunMs / 1000)}s`);
     }
   }
-  if (aborted) {
+  if (controller.signal.aborted) {
     console.log(`  🖥️ blank/${caseName}: 客户端断开，停止输出（共 ${n} 块）`);
     return;
   }
+  console.log(`  🖥️ blank/${caseName}: ✅ 完成，共 ${n} 块，耗时 ${Math.round((Date.now() - started) / 1000)}s`);
   const done = `\n\n✅ blank/${caseName} 完成：共 ${n} 块，耗时 ${Math.round((Date.now() - started) / 1000)}s。现在切走再切回 webview 观察是否白屏。`;
-  res.write(frame(id, created, model, { content: done }));
-  res.write(frame(id, created, model, {}, 'stop'));
-  res.write('data: [DONE]\n\n');
+  await writeFrame(res, controller, frame(id, created, model, { content: done }));
+  await writeFrame(res, controller, frame(id, created, model, {}, 'stop'));
+  await writeFrame(res, controller, 'data: [DONE]\n\n');
   res.end();
 }
 
@@ -224,24 +241,24 @@ async function subtaskCase(req, res, cfg, messages, stream, model) {
     }
 
     sseHead(res);
-    res.write(frame(id, created, model, { role: 'assistant', content: '' }));
-    let aborted = false;
-    res.once('close', () => { aborted = true; });
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    if (!await writeFrame(res, controller, frame(id, created, model, { role: 'assistant', content: '' }))) return;
     let sent = 0;
-    while (sent < bytes && !aborted) {
+    while (sent < bytes && !controller.signal.aborted) {
       const size = Math.min(chunkSize, bytes - sent);
       const piece = randomBytes(Math.ceil(size / 2)).toString('hex').replace(/(.{160})/g, '$1\n').slice(0, size);
-      try { res.write(frame(id, created, model, { content: piece })); } catch { aborted = true; break; }
+      if (!await writeFrame(res, controller, frame(id, created, model, { content: piece }))) break;
       sent += Buffer.byteLength(piece, 'utf8');
       if (cfg.blankChunkMs) await sleep(cfg.blankChunkMs);
     }
-    if (aborted) {
+    if (controller.signal.aborted) {
       console.log(`  🧵 blank/subtask: 子会话被中断（已输出 ${Math.round(sent / 1024 / 1024 * 10) / 10}MB）`);
       return;
     }
-    res.write(frame(id, created, model, { content: '\n【子会话完成】全部用例已生成。' }));
-    res.write(frame(id, created, model, {}, 'stop'));
-    res.write('data: [DONE]\n\n');
+    await writeFrame(res, controller, frame(id, created, model, { content: '\n【子会话完成】全部用例已生成。' }));
+    await writeFrame(res, controller, frame(id, created, model, {}, 'stop'));
+    await writeFrame(res, controller, 'data: [DONE]\n\n');
     res.end();
     console.log('  🧵 blank/subtask: 子会话完成，等待父会话收尾');
     return;
